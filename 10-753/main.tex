@@ -1,0 +1,936 @@
+\documentclass{article}
+\usepackage{color,soul}
+\usepackage[colorlinks=true,citecolor=blue,linkcolor=black,urlcolor=blue]{hyperref}
+\input{preamble}
+\DeclareMathOperator{\tr}{tr}
+\DeclareMathOperator{\supp}{supp}
+\DeclareMathOperator{\TV}{TV}
+\begin{document}
+
+% Source: remarkable-notes.pdf, first two lecture blocks.
+\section{Denoising Diffusion Probabilistic Models}
+
+\textbf{Generative modeling}: Given observations $\vbx_1,\dots,\vbx_n\sim p$, learn a distribution $\hat p_n\approx p$ from which new samples can be generated.
+
+\textbf{Multivariate Gaussian}: For $\vbmu\in\bbR^d$ and positive-definite $\vbSigma\in\bbR^{d\times d}$,
+\BE{
+ \calN(\vbx;\vbmu,\vbSigma)=\f{1}{(2\pi)^{d/2}\det(\vbSigma)^{1/2}}
+ \exp\bpa{-\f12(\vbx-\vbmu)^\top\vbSigma^{-1}(\vbx-\vbmu)}.
+}
+
+\subsection{Forward and Reverse Processes}
+
+\hl{\textbf{Forward diffusion}}: Set $\alpha_t=1-\beta_t$, $\bar\alpha_t=\prod_{s=1}^t\alpha_s$, and $\bar\alpha_0=1$. For $0<\beta_t<1$,
+\BA{
+ q(\vbx_t\mid\vbx_{t-1})&=\calN(\vbx_t;\sqrt{\alpha_t}\vbx_{t-1},\beta_t\vbI),\\
+ \vbx_t&=\sqrt{\alpha_t}\vbx_{t-1}+\sqrt{\beta_t}\vbeps_t,
+ \qquad \vbeps_t\overset{\mathrm{iid}}\sim\calN(\mathbf0,\vbI).
+}
+The independent noise keeps the second moment controlled:
+\BE{
+ \E{\bnm{\vbx_t}^2}=\alpha_t\E{\bnm{\vbx_{t-1}}^2}+\beta_t d.
+}
+In particular, if $\E{\bnm{\vbx_0}^2}=d$, then every subsequent second moment equals $d$. The process approaches a standard Gaussian when $\bar\alpha_t\to0$; the samples themselves do not converge to zero.
+
+\textbf{Forward marginal}: Repeated Gaussian composition gives
+\BE{
+ q(\vbx_t\mid\vbx_0)=\calN(\vbx_t;\sqrt{\bar\alpha_t}\vbx_0,(1-\bar\alpha_t)\vbI),
+ \qquad \vbx_t=\sqrt{\bar\alpha_t}\vbx_0+\sqrt{1-\bar\alpha_t}\vbeps.
+}
+
+\textbf{Reverse model}: Learn $p_\theta(\vbx_{t-1}\mid\vbx_t)$ and sample backward from $p(\vbx_T)=\calN(\mathbf0,\vbI)$:
+\BE{
+ p_\theta(\vbx_{0:T})=p(\vbx_T)\prod_{t=1}^T p_\theta(\vbx_{t-1}\mid\vbx_t),
+ \qquad p_\theta(\vbx_{t-1}\mid\vbx_t)=\calN(\vbmu_\theta(\vbx_t,t),\vbSigma_\theta(\vbx_t,t)).
+}
+Small forward steps motivate approximately Gaussian reverse transitions. For images, the mean or noise predictor is often a U-Net.
+\BI{
+ \item Supply time as an input using a sinusoidal encoding, for example
+ \BE{\gamma(t)=(\sin(2^0\pi t),\cos(2^0\pi t),\dots,\sin(2^{L-1}\pi t),\cos(2^{L-1}\pi t)).}
+ \item Random Fourier features use $\gamma(\vbv)=(\cos(2\pi\vbb_1^\top\vbv),\sin(2\pi\vbb_1^\top\vbv),\dots,\cos(2\pi\vbb_m^\top\vbv),\sin(2\pi\vbb_m^\top\vbv))$, rather than the identity encoding.
+}
+
+\subsection{Likelihood and the Variational Bound}
+
+\textbf{Maximum likelihood}: Optimize
+\BE{
+ J(\theta)=\Ep{\vbx_0\sim q}{\log p_\theta(\vbx_0)}
+ \approx\f1n\sum_{i=1}^n\log p_\theta(\vbx_0^{(i)}),
+ \qquad p_\theta(\vbx_0)=\int p_\theta(\vbx_{0:T})\d\vbx_{1:T}.
+}
+The integral over latent intermediate states is generally intractable.
+
+\hl{\textbf{Evidence lower bound (ELBO)}}: Jensen's inequality gives
+\BA{
+ \log p_\theta(\vbx_0)
+ &=\log\int q(\vbx_{1:T}\mid\vbx_0)\f{p_\theta(\vbx_{0:T})}{q(\vbx_{1:T}\mid\vbx_0)}\d\vbx_{1:T}\\
+ &\geq\Ep{q(\vbx_{1:T}\mid\vbx_0)}{\log\f{p_\theta(\vbx_{0:T})}{q(\vbx_{1:T}\mid\vbx_0)}}.
+}
+Here Jensen says $\E{\log Z}\leq\log\E{Z}$. Averaging over the data gives $J(\theta)\geq K(\theta)$, where
+\BE{
+ K(\theta)=\Ep{q(\vbx_{0:T})}{\log p(\vbx_T)+\sum_{t=1}^T\log\f{p_\theta(\vbx_{t-1}\mid\vbx_t)}{q(\vbx_t\mid\vbx_{t-1})}}.
+}
+
+\textbf{KL divergence}: $D_{\mathrm{KL}}(a\Vert b)=\int a(u)\log(a(u)/b(u))\d u$.
+
+\textbf{ELBO decomposition}: By Bayes' rule and the Markov property,
+\BE{
+ q(\vbx_t\mid\vbx_{t-1})
+ =q(\vbx_{t-1}\mid\vbx_t,\vbx_0)\f{q(\vbx_t\mid\vbx_0)}{q(\vbx_{t-1}\mid\vbx_0)}.
+}
+Substitution telescopes the marginal-density terms, yielding
+\BA{
+ K(\theta)={}&-\Ep{q(\vbx_0)}{D_{\mathrm{KL}}(q(\vbx_T\mid\vbx_0)\Vert p(\vbx_T))}\\
+ &-\sum_{t=2}^T\Ep{q(\vbx_0,\vbx_t)}{D_{\mathrm{KL}}(q(\vbx_{t-1}\mid\vbx_t,\vbx_0)\Vert p_\theta(\vbx_{t-1}\mid\vbx_t))}\\
+ &+\Ep{q(\vbx_0,\vbx_1)}{\log p_\theta(\vbx_0\mid\vbx_1)}.
+}
+These terms are \textbf{prior matching}, \textbf{denoising transitions}, and \textbf{reconstruction}, respectively.
+
+\textbf{Forward posterior}: Gaussian conditioning gives
+\BA{
+ q(\vbx_{t-1}\mid\vbx_t,\vbx_0)&=\calN(\tilde{\vbmu}_t(\vbx_t,\vbx_0),\tilde\beta_t\vbI),\\
+ \tilde{\vbmu}_t&=\f{\sqrt{\alpha_t}(1-\bar\alpha_{t-1})}{1-\bar\alpha_t}\vbx_t
+ +\f{\beta_t\sqrt{\bar\alpha_{t-1}}}{1-\bar\alpha_t}\vbx_0,\\
+ \tilde\beta_t&=\f{\beta_t(1-\bar\alpha_{t-1})}{1-\bar\alpha_t}.
+}
+The unconditional reverse kernel is a continuous mixture,
+\BE{
+ q(\vbx_{t-1}\mid\vbx_t)=\int q(\vbx_{t-1}\mid\vbx_t,\vbx_0)q(\vbx_0\mid\vbx_t)\d\vbx_0,
+}
+so it need not be exactly Gaussian. Fixing the model variance to $\sigma_t^2\vbI$, with $\sigma_t^2=\tilde\beta_t$ or $\beta_t$, makes each denoising KL equal, up to a parameter-independent term, to
+\BE{\f{1}{2\sigma_t^2}\bnm{\tilde{\vbmu}_t-\vbmu_\theta(\vbx_t,t)}^2.}
+
+\hl{\textbf{Noise prediction}}: Substitute $\vbx_0=(\vbx_t-\sqrt{1-\bar\alpha_t}\vbeps)/\sqrt{\bar\alpha_t}$ into the posterior mean:
+\BA{
+ \tilde{\vbmu}_t&=\f1{\sqrt{\alpha_t}}\bpa{\vbx_t-\f{\beta_t}{\sqrt{1-\bar\alpha_t}}\vbeps},\\
+ \vbmu_\theta(\vbx_t,t)&=\f1{\sqrt{\alpha_t}}\bpa{\vbx_t-\f{\beta_t}{\sqrt{1-\bar\alpha_t}}\vbeps_\theta(\vbx_t,t)}.
+}
+The denoising objective becomes
+\BE{
+ \f{\beta_t^2}{2\sigma_t^2\alpha_t(1-\bar\alpha_t)}
+ \Ep{\vbx_0,\vbeps}{\bnm{\vbeps_\theta(\sqrt{\bar\alpha_t}\vbx_0+\sqrt{1-\bar\alpha_t}\vbeps,t)-\vbeps}^2}.
+}
+In practice, the time-dependent weight is often dropped.
+\BN{
+ \item Sample $\vbx_0\sim q$, $t\sim\calU\{1,\dots,T\}$, and $\vbeps\sim\calN(\mathbf0,\vbI)$.
+ \item Take a gradient step on $\bnm{\vbeps-\vbeps_\theta(\sqrt{\bar\alpha_t}\vbx_0+\sqrt{1-\bar\alpha_t}\vbeps,t)}^2$.
+ \item To generate, initialize $\vbx_T\sim\calN(\mathbf0,\vbI)$ and iterate $\vbx_{t-1}=\vbmu_\theta(\vbx_t,t)+\sigma_t\vbz$, with fresh Gaussian $\vbz$ (and no added noise at the final step when $\sigma_1=0$).
+}
+
+\textbf{Conditional diffusion}: For paired data $(\vbx_0,y)\sim q$, learn $p_\theta(\vbx_0\mid y)$ by including an encoding $\tau_\theta(y)$ in the predictor:
+\BE{\Ep{\vbx_0,y,t,\vbeps}{\bnm{\vbeps-\vbeps_\theta(\vbx_t,t,\tau_\theta(y))}^2}.}
+
+% Source: stochastic-convergence block.
+\section{Modes of Stochastic Convergence}
+
+\textbf{Ordinary convergence}: For $z_n,z\in\bbR^d$, $z_n\to z$ means that for every $\epsilon>0$ there is $N$ such that $n\geq N$ implies $\bnm{z_n-z}<\epsilon$.
+
+\textbf{Probability space}: $(\Omega,\calF,\bbP)$ consists of a sample space, a sigma-algebra of events, and a countably additive probability measure with $\bbP(\Omega)=1$. For disjoint events $A_i$, $\bbP(\bigcup_i A_i)=\sum_i\bbP(A_i)$.
+
+\hl{\textbf{Convergence in distribution}}: For real random variables, $Z_n\xrightarrow{d}Z$ if $F_{Z_n}(x)\to F_Z(x)$ at every continuity point of $F_Z$.
+\BI{
+ \item Only the distributions converge; the realized values need not approach one another. This is also called convergence in law.
+ \item CDFs always exist, whereas densities may not.
+ \item Continuity points matter: $Z_n\equiv1/n\to0$, but $F_{Z_n}(0)=0$ while $F_0(0)=1$.
+}
+
+\textbf{Weak convergence}: Let $P_n=\calL(Z_n)$ and $P=\calL(Z)$. Then $P_n\Rightarrow P$ if
+\BE{\int f\d P_n\to\int f\d P\quad\text{for every bounded continuous }f.}
+Since $\int f\d P=\E{f(Z)}$, this is equivalent to convergence of bounded continuous test-function expectations. If a density exists, $\int f\d P=\int f(z)p(z)\d z$.
+
+\textbf{Portmanteau characterization}: On $\bbR^d$, convergence in distribution is equivalent to weak convergence of laws. In one dimension this gives the CDF characterization above. It does not imply convergence of unbounded test-function expectations: if $\P{Z_n=n}=1/n$ and $\P{Z_n=0}=1-1/n$, then $Z_n\xrightarrow{d}0$ but $\E{Z_n}=1$.
+
+\textbf{Scheff\'e's theorem}: If probability densities $p_n\to p$ almost everywhere and $p$ is itself a probability density, then $\int|p_n-p|\to0$, hence the corresponding laws converge weakly.
+\BI{
+ \item The requirement $\int p=1$ matters: $p_n=\mathbf1_{[n,n+1]}$ converges pointwise to zero, which is not a density.
+ \item The converse fails: $p_n(x)=1+\sin(2\pi n x)$ on $[0,1]$ converges weakly to the uniform law, although the densities generally do not converge pointwise.
+ \item Uniform distributions on $\{1/n,2/n,\dots,1\}$ also converge weakly to $\calU[0,1]$, despite having no Lebesgue densities.
+}
+
+\textbf{Central limit theorem}: If $X_i$ are iid with mean $\mu$ and variance $0<\sigma^2<\infty$,
+\BE{\f{\sum_{i=1}^n(X_i-\mu)}{\sigma\sqrt n}\xrightarrow{d}\calN(0,1).}
+
+\hl{\textbf{Convergence in probability}}: $Z_n\xrightarrow{P}Z$ if, for every $\epsilon>0$,
+\BE{\P{\bnm{Z_n-Z}\geq\epsilon}\to0.}
+Equivalently, the measure of $\{\omega:\bnm{Z_n(\omega)-Z(\omega)}\geq\epsilon\}$ tends to zero. This is convergence in measure with respect to $\bbP$.
+
+\textbf{Almost-sure convergence}: $Z_n\xrightarrow{\mathrm{a.s.}}Z$ if
+\BE{\P{\omega:\lim_{n\to\infty}Z_n(\omega)=Z(\omega)}=1.}
+Probability convergence controls the error separately at each $n$; almost-sure convergence follows the entire sequence at almost every fixed outcome.
+
+\textbf{$L^p$ convergence}: For $p\geq1$, $Z_n\xrightarrow{L^p}Z$ if
+\BE{\bnm{Z_n-Z}_{L^p}=\bpa{\E{\bnm{Z_n-Z}^p}}^{1/p}\to0.}
+
+\textbf{Implications}:
+\BE{
+ Z_n\xrightarrow{\mathrm{a.s.}}Z\ \imp\ Z_n\xrightarrow{P}Z\ \imp\ Z_n\xrightarrow{d}Z,
+ \qquad Z_n\xrightarrow{L^p}Z\ \imp\ Z_n\xrightarrow{P}Z.
+}
+The reverse implications generally fail.
+\BI{
+ \item \textbf{Typewriter sequence}: On $\Omega=[0,1)$ with uniform measure, enumerate $\mathbf1_{[j/k,(j+1)/k)}$, $j=0,\dots,k-1$, row by row for $k=1,2,\dots$. The probability of a value one in row $k$ is $1/k$, so the sequence converges to zero in probability and in every finite $L^p$. Each outcome is in one interval of every row, so the sequence does not converge almost surely.
+ \item \textbf{Distribution does not imply probability}: Let $X$ be uniform on $\{-1,1\}$ and $X_n=-X$. The laws are identical, but $|X_n-X|=2$ always.
+ \item \textbf{Almost sure does not imply $L^p$}: On $[0,1]$, set $X_n=n^{1/p}\mathbf1_{[0,1/n]}$ and $X=0$. Then $X_n\to0$ almost surely, but $\E{|X_n|^p}=1$.
+ \item For $X_n=n\mathbf1_{[0,1/n]}$, $X_n\to0$ almost surely while $\E{X_n}=1$ and $\Var(X_n)=n-1$.
+}
+Convergence in $L^p$, $p\geq1$, implies convergence of expectations; for $p\geq2$ it also implies convergence of variances (with finite corresponding moments). In particular,
+\BE{\bab{\bnm{Z_n}_{L^2}-\bnm{Z}_{L^2}}\leq\bnm{Z_n-Z}_{L^2}\to0.}
+
+% Source: white noise and Wiener processes.
+\section{Brownian Motion and White Noise}
+
+\textbf{Deterministic ODE}: For a smooth vector field $b:\bbR^n\to\bbR^n$, a trajectory satisfies $x(0)=x_0$ and $\dot x(t)=b(x(t))$. Random perturbations motivate the formal equation
+\BE{\dot X_t=b(X_t)+B(X_t)\xi_t,\qquad B:\bbR^n\to\bbR^{n\times m}.}
+Particles undergoing small independent fluctuations suggest paths that are continuous but nowhere differentiable.
+
+\textbf{Einstein diffusion equation}: In one dimension,
+\BE{\p_t p=D\p_{xx}p,\qquad \E{X_t^2}=2Dt\quad(X_0=0).}
+The Stokes--Einstein relation is $D=k_BT/(6\pi\eta r)$, with particle radius $r$, fluid viscosity $\eta$, temperature $T$, and Boltzmann constant $k_B$. Thus $k_B=6\pi\eta rD/T$ and $N_A=R/k_B$; Brownian-motion measurements historically allowed estimation of Avogadro's number.
+
+\textbf{From white noise to an SDE}: Formally $W_t=\int_0^t\xi_s\d s$ and $\xi_t=\dot W_t$, so
+\BA{
+ \d X_t&=b(t,X_t)\d t+B(t,X_t)\d W_t,\\
+ X_t&=X_0+\int_0^t b(s,X_s)\d s+\int_0^t B(s,X_s)\d W_s.
+}
+The second integral requires stochastic integration.
+
+\textbf{Independent increments force linear variance}: Suppose increments are independent, stationary, centered, and have finite variance. Writing $v(t)=\Var(W_t-W_0)$ gives
+\BE{v(s+t)=v(s)+v(t).}
+Since $v$ is nonnegative and additive, it is monotone, hence $v(t)=ct$. Standard Brownian motion normalizes $c=1$.
+
+\textbf{White-noise scaling}: On a grid of width $\Delta t$, write $\widehat W_T=\sum_{k=1}^{T/\Delta t}\xi_k\Delta t$. Independence gives
+\BE{\Var(\widehat W_T)=T\Delta t\Var(\xi_k).}
+To obtain variance $T$, one needs $\Var(\xi_k)=1/\Delta t$. Thus white noise cannot be an ordinary collection of finite-variance pointwise values in the continuum limit.
+
+\textbf{Dirac delta}: The delta is a distribution characterized by $\int f(x)\delta(x-a)\d x=f(a)$, rather than an ordinary function with a finite value at zero.
+
+\textbf{White-noise covariance}: In the distributional sense,
+\BE{\E{\xi_t}=0,\qquad \E{\xi_t\xi_s}=\delta(t-s).}
+Precisely, for square-integrable deterministic test functions $f,g$,
+\BE{
+ \E{\bpa{\int f(t)\xi_t\d t}\bpa{\int g(s)\xi_s\d s}}
+ =\int f(t)g(t)\d t.
+}
+The delta covariance gives this identity by integrating first in $s$.
+
+\textbf{Gaussian-increment motivation}: For iid centered unit-variance $Z_k$ and $\Delta t=(t-s)/n$,
+\BE{\sqrt{\Delta t}\sum_{k=1}^nZ_k
+ =\sqrt{t-s}\f1{\sqrt n}\sum_{k=1}^nZ_k\xrightarrow{d}\calN(0,t-s).}
+Gaussian grid noise gives these increments exactly; a random-walk limit motivates the general construction. The increasingly diffuse densities $\calN(0,1/\Delta t)$ for grid white noise do not converge to an ordinary probability density.
+
+\hl{\textbf{Wiener process}}: A standard Wiener process $(W_t)_{t\geq0}$ satisfies:
+\BN{
+ \item $W_0=0$ almost surely.
+ \item Increments on disjoint time intervals are independent.
+ \item $W_t-W_s\sim\calN(0,t-s)$ for $0\leq s<t$.
+ \item Sample paths are continuous almost surely.
+}
+It has mean zero, variance $t$, and almost surely nowhere-differentiable paths. Its covariance is
+\BE{\Cov(W_s,W_t)=\min(s,t).}
+\textit{Proof}: For $s\leq t$, write $W_t=W_s+(W_t-W_s)$; the increment is independent of $W_s$ and centered, so $\E{W_sW_t}=\E{W_s^2}=s$.
+
+\textbf{Generalized derivative}: White noise is the distributional derivative of Brownian motion. For smooth compactly supported $f$,
+\BE{\ban{W',f}=-\int W_t f'(t)\d t.}
+The formal integral $W_t=\int_0^t\xi_s\d s$ is not an ordinary Riemann or Lebesgue integral of a pointwise noise function.
+
+\textbf{Fractional Brownian motion}: Relaxing independent increments gives a centered Gaussian process $B^H$ with Hurst exponent $H\in(0,1)$ and
+\BE{
+ \E{B_t^HB_s^H}=\f12(t^{2H}+s^{2H}-|t-s|^{2H}),
+ \qquad \Var(B_t^H-B_s^H)=|t-s|^{2H}.
+}
+The case $H=1/2$ is standard Brownian motion.
+
+% Source: total and quadratic variation; stochastic integrals.
+\section{Variation and Stochastic Integration}
+
+\subsection{Total and Quadratic Variation}
+
+\textbf{Partitions}: For $x:[0,T]\to\bbR$, let $\Pi=\{0=t_0<\cdots<t_n=T\}$, $|\Pi|=\max_i(t_{i+1}-t_i)$, and $\Delta_i x=x_{t_{i+1}}-x_{t_i}$. Define
+\BE{V_\Pi(x)=\sum_i|\Delta_i x|,\qquad \TV(x;[0,T])=\sup_\Pi V_\Pi(x).}
+The triangle inequality shows that $V_\Pi$ increases under refinement. A function has bounded variation when its total variation is finite.
+
+\textbf{Variation of smooth functions}: If $f\in C^1([0,T])$,
+\BE{\TV(f;[0,T])=\int_0^T|f'(t)|\d t.}
+The increment sum is a Riemann sum of absolute difference quotients times interval lengths.
+
+\textbf{Quadratic variation}: Define $Q_\Pi(x)=\sum_i(\Delta_i x)^2$ and, when the limit exists,
+\BE{[x]_T=\lim_{|\Pi|\to0}Q_\Pi(x).}
+For stochastic processes one specifies convergence in probability, $L^2$, or almost surely along a chosen partition sequence. Unlike total variation, the quadratic sums are not monotone under refinement.
+
+\textbf{Continuous bounded-variation paths have zero quadratic variation}:
+\BE{Q_\Pi(f)\leq\max_i|\Delta_i f|\sum_i|\Delta_i f|\leq\max_i|\Delta_i f|\TV(f;[0,T])\to0.}
+Uniform continuity makes the maximum increment tend to zero. In particular this applies to $C^1$ paths.
+
+\textbf{First Borel--Cantelli lemma}: If $\sum_n\P{A_n}<\infty$, then
+\BE{\P{A_n\text{ infinitely often}}=\P{\limsup_n A_n}=0,\qquad
+ \limsup_n A_n=\bigcap_{N\geq1}\bigcup_{n\geq N}A_n.}
+\textit{Proof}: For every $N$, the probability is at most $\sum_{n\geq N}\P{A_n}$, whose tail tends to zero. Independence is not required.
+
+\hl{\textbf{Quadratic variation of Brownian motion}}: $[W]_T=T$. For deterministic partitions,
+\BE{\E{Q_\Pi(W)}=T,\qquad \Var(Q_\Pi(W))=2\sum_i(\Delta_i t)^2\leq2T|\Pi|.}
+Here $\E{Z^4}=3v^2$ and $\Var(Z^2)=2v^2$ for $Z\sim\calN(0,v)$. Thus $Q_\Pi\to T$ in $L^2$.
+
+\textit{Almost-sure proof on dyadic partitions}: With $t_i=iT/2^n$,
+\BE{\P{|Q_n-T|>\epsilon}\leq\f{2T^2}{2^n\epsilon^2}.}
+The probabilities are summable. Borel--Cantelli gives eventual error at most $\epsilon$ almost surely for each fixed $\epsilon$. Intersecting the probability-one events for $\epsilon=1/k$, $k\geq1$, proves $Q_n\to T$ almost surely. Consequently, Brownian paths have infinite total variation on every nontrivial interval almost surely: finite total variation and continuity would force zero quadratic variation.
+
+\subsection{The It\^o Integral}
+
+\textbf{Filtration and adaptation}: A filtration $(\calF_t)$ is an increasing family of sigma-algebras representing available information. A process $H_t$ is adapted if $H_t$ is $\calF_t$-measurable for every $t$. For example,
+\BE{\{\omega:H_t(\omega)\in B\}\in\calF_t\quad\text{for every Borel set }B.}
+Adaptation expresses that the integrand does not use future information. Below, integrands are predictable (or suitably progressively measurable), and $W$ is Brownian with respect to the filtration.
+
+\textbf{Riemann--Stieltjes integration}: Consider tagged sums
+\BE{S(\Pi,c)=\sum_i f(c_i)(g(t_{i+1})-g(t_i)),\qquad c_i\in[t_i,t_{i+1}].}
+For continuous $f$ and bounded-variation $g$, these converge independently of the tags. Indeed, with modulus of continuity $\omega_f(\delta)=\sup_{|x-y|\leq\delta}|f(x)-f(y)|$,
+\BE{|S(\Pi,c)-S(\Pi,c')|\leq\omega_f(|\Pi|)\TV(g;[0,T])\to0.}
+Comparing refinements also gives existence. For Brownian $g$, the bounded-variation argument fails, and the tag choice can change the limit.
+
+\textbf{Example: integrating Brownian motion against itself}: Take $c_i=t_i+\lambda(t_{i+1}-t_i)$, $0\leq\lambda\leq1$. The identity
+\BE{
+ \sum_i W_{c_i}\Delta_i W
+ =\f12W_T^2-\f12\sum_i(W_{t_{i+1}}-W_{c_i})^2
+ +\f12\sum_i(W_{c_i}-W_{t_i})^2
+}
+shows that the limit in $L^2$ is
+\BE{\f12W_T^2+\bpa{\lambda-\f12}T.}
+The two squared-increment sums have means $(1-\lambda)T$ and $\lambda T$, and variances tending to zero with the mesh. Left endpoints ($\lambda=0$) give the It\^o integral; midpoint sampling ($\lambda=1/2$) gives the Stratonovich value in this example.
+
+\textbf{Simple adapted integrands}: If $H_s=H_i$ on $(t_i,t_{i+1}]$, with $H_i$ measurable with respect to $\calF_{t_i}$, define
+\BE{\int_0^T H_s\d W_s=\sum_iH_i(W_{t_{i+1}}-W_{t_i}).}
+For general square-integrable integrands, extend by completion in the norm $\E{\int_0^T|H_s|^2\d s}^{1/2}$.
+
+\hl{\textbf{It\^o isometry}}:
+\BE{\E{\bpa{\int_0^T H_s\d W_s}^2}=\E{\int_0^T H_s^2\d s}.}
+For simple processes, cross terms vanish by conditioning on past information, and the diagonal terms contribute $\E{H_i^2}\Delta_i t$. The right-hand side is an ordinary pathwise time integral, followed by expectation.
+
+\textbf{Linearity}:
+\BE{\int_0^T(aH_s+bG_s)\d W_s=a\int_0^T H_s\d W_s+b\int_0^T G_s\d W_s.}
+
+\textbf{Martingale and zero-mean properties}: If $\E{\int_0^T H_s^2\d s}<\infty$, then $M_t=\int_0^tH_s\d W_s$ is a square-integrable martingale:
+\BE{\Ec{M_t}{\calF_s}=M_s\quad(s\leq t),\qquad \E{M_t}=0.}
+The tower property $\E{\Ec{X}{\calF_s}}=\E{X}$ gives the second assertion from $M_0=0$. Local square integrability alone generally yields a local martingale.
+
+\textbf{Ordinary versus stochastic integrals}: Fixing $\omega$ makes $\int H_s(\omega)\d s$ an ordinary integral. Fixing a Brownian path does not make $\int H_s\d W_s$ an ordinary Riemann--Stieltjes integral for arbitrary continuous $H$, because $W$ has infinite variation.
+
+\textbf{Deterministic product rule}: For $f\in C^1$,
+\BE{\d(f(t)W_t)=f'(t)W_t\d t+f(t)\d W_t.}
+Hence
+\BE{\int_a^b f(t)\d W_t=f(b)W_b-f(a)W_a-\int_a^b f'(t)W_t\d t.}
+For $f(a)=f(b)=0$, this is exactly the distributional identity $\ban{W',f}=-\ban{W,f'}$, connecting stochastic integration and generalized white noise.
+
+\textbf{It\^o--Stratonovich conversion}: For sufficiently smooth $f$,
+\BE{\int_0^T f(W_t)\circ\d W_t=\int_0^T f(W_t)\d W_t+\f12\int_0^T f'(W_t)\d t.}
+The Stratonovich integral obeys the ordinary chain rule:
+\BE{F(W_T)-F(W_0)=\int_0^T F'(W_t)\circ\d W_t.}
+\textit{Proof sketch}: Expand the symmetric sum as
+\BE{\sum_i\f{f(W_{t_i})+f(W_{t_{i+1}})}2\Delta_i W
+ =\sum_i f(W_{t_i})\Delta_i W+\f12\sum_i f'(W_{t_i})(\Delta_i W)^2+o_P(1).}
+Weighted quadratic variation turns the second sum into $\frac12\int f'(W_t)\d t$. Brownian increments have stochastic scale $\sqrt{\Delta t}$, so these second-order terms persist; analogous terms for smooth finite-variation paths vanish.
+
+% Source: Ito processes, quadratic covariation, Ito's formula.
+\section{It\^o Processes and It\^o's Formula}
+
+\textbf{It\^o process}: An adapted continuous process of the form
+\BE{X_t=X_0+\int_0^t b_s\d s+\int_0^t\sigma_s\d W_s,
+ \qquad \d X_t=b_t\d t+\sigma_t\d W_t.}
+Here $b_t$ is the drift rate and $\sigma_t$ the volatility. Over a short interval, the increment is locally approximated by a Gaussian with mean $b_t\Delta t$ and variance $\sigma_t^2\Delta t$.
+\BI{
+ \item Drift can depend on the past, for example $b_t=t^{-1}\int_0^tX_s\d s$ for $t>0$.
+ \item Volatility can depend on a running maximum, for example $\sigma_t=f(\max_{s\leq t}X_s)$.
+ \item A coupled system $\d X_t=Y_t\d t+\sigma\d W_t$, $\d Y_t=-\mu Y_t\d t+\eta\d B_t$ illustrates that $X$ alone need not be Markov.
+}
+
+\textbf{Diffusion process}: The usual Markov diffusion has coefficients given by deterministic functions of the current time and state, $b_t=b(t,X_t)$, $\sigma_t=\sigma(t,X_t)$, under conditions ensuring a well-posed SDE.
+
+\textbf{Quadratic covariation}:
+\BE{[X,Y]_t=\lim_{|\Pi|\to0}\sum_i\Delta_i X\Delta_i Y,\qquad [X]_t=[X,X]_t,}
+with convergence in probability for continuous semimartingales. It is bilinear and satisfies the polarization identity
+\BE{[X,Y]_t=\f12([X+Y]_t-[X]_t-[Y]_t).}
+The differential notation $\d X_t\d Y_t:=\d[X,Y]_t$ summarizes these limits.
+
+\textbf{Finite-variation terms vanish}: If $A$ is continuous with finite variation and $X$ is continuous, then
+\BE{\bab{\sum_i\Delta_i A\Delta_i X}\leq\omega_X(|\Pi|)\TV(A;[0,t])\to0.}
+Thus $[A,X]_t=0$. In particular,
+\BE{(\d t)^2=0,\qquad\d t\d W_t=0,\qquad(\d W_t)^2=\d t.}
+If $W^1,W^2$ have constant instantaneous correlation $\rho$, then $[W^1,W^2]_t=\rho t$ and $\d W_t^1\d W_t^2=\rho\d t$.
+
+\textbf{Covariation of It\^o processes}: For scalar processes driven by the same $m$-dimensional Brownian motion, with row-vector volatilities,
+\BE{[X,Y]_t=\int_0^t\sigma_s^X(\sigma_s^Y)^\top\d s.}
+The drifts have finite variation and make no contribution.
+
+\subsection{Chain and Product Rules}
+
+\textbf{Regularity notation}: $f\in C^{1,2}$ means that $f$, $\p_t f$, $\p_x f$, and $\p_{xx}f$ exist and are continuous; in multiple dimensions, all spatial derivatives through order two are included.
+
+\hl{\textbf{It\^o's formula for Brownian motion}}: If $f\in C^2(\bbR)$,
+\BE{\d f(W_t)=f'(W_t)\d W_t+\f12f''(W_t)\d t.}
+\textit{Proof sketch}: Taylor-expand $f(W_{t_{i+1}})-f(W_{t_i})$, sum, and use
+\BE{\sum_i g(W_{t_i})(\Delta_i W)^2\longrightarrow\int_0^t g(W_s)\d s.}
+The linear terms give the It\^o integral; the quadratic terms survive because $[W]_t=t$.
+
+\hl{\textbf{One-dimensional It\^o formula}}: For $\d X_t=b(t,X_t)\d t+\sigma(t,X_t)\d W_t$ and $f\in C^{1,2}$,
+\BE{\d f(t,X_t)=\bpa{\p_t f+b\p_x f+\f12\sigma^2\p_{xx}f}(t,X_t)\d t
+ +\sigma(t,X_t)\p_x f(t,X_t)\d W_t.}
+Taylor expansion formally contains $f_t\d t+f_x\d X+\frac12f_{xx}(\d X)^2+f_{tx}\d t\d X+\frac12f_{tt}(\d t)^2$. The multiplication rules eliminate the last two terms and give $(\d X)^2=\sigma^2\d t$. This second-order correction is absent from the classical chain rule. For time-independent $f$,
+\BE{\d f(X_t)=f'(X_t)\d X_t+\f12 f''(X_t)\sigma_t^2\d t.}
+
+\textbf{Multidimensional setup}: For independent Brownian coordinates $W^1,\dots,W^m$,
+\BE{\d X_t^i=b_i(t,X_t)\d t+\sum_{k=1}^m\sigma_{ik}(t,X_t)\d W_t^k,
+ \qquad a=\sigma\sigma^\top,\quad a_{ij}=\sum_k\sigma_{ik}\sigma_{jk}.}
+Then $\d[X^i,X^j]_t=a_{ij}(t,X_t)\d t$.
+
+\textbf{Matrix covariation form}: For a scalar-valued $f(t,x)$,
+\BE{\d f(t,X_t)=\p_t f\d t+\nabla f^\top\d X_t+\f12\sum_{i,j}\p_{ij}f\d[X^i,X^j]_t.}
+Here $\nabla f$ is the spatial gradient and $\nabla^2 f$ the Hessian. Equivalently,
+\BE{\d f(t,X_t)=\bpa{\p_t f+b^\top\nabla f+\f12\tr(a\nabla^2f)}(t,X_t)\d t
+ +\nabla f(t,X_t)^\top\sigma(t,X_t)\d W_t.}
+
+\textbf{It\^o product rule}:
+\BA{\d(X_tY_t)&=X_t\d Y_t+Y_t\d X_t+\d[X,Y]_t,\\
+ X_tY_t-X_0Y_0&=\int_0^tX_s\d Y_s+\int_0^tY_s\d X_s+[X,Y]_t.}
+Apply the multidimensional formula to $f(x,y)=xy$, whose mixed derivative equals one.
+
+\textbf{Quadratic variation of an It\^o process}:
+\BE{[X]_t=\int_0^t\sigma_s^2\d s.}
+Formally, $(b_t\d t+\sigma_t\d W_t)^2=\sigma_t^2\d t$.
+
+\subsection{Examples}
+
+\textbf{Brownian self-integral}: Applying It\^o's formula to $f(x)=x^2$ gives
+\BE{\int_0^tW_s\d W_s=\f12(W_t^2-t).}
+
+\textbf{Mean-zero Ornstein--Uhlenbeck process}: For $\d X_t=-\theta X_t\d t+\sigma\d W_t$, multiply by $e^{\theta t}$:
+\BE{\d(e^{\theta t}X_t)=\sigma e^{\theta t}\d W_t,
+ \qquad X_t=e^{-\theta t}X_0+\sigma\int_0^t e^{-\theta(t-s)}\d W_s.}
+
+\textbf{Integrated Brownian motion}: The product rule for $tW_t$ gives
+\BE{\int_0^T W_t\d t=TW_T-\int_0^T t\d W_t=\int_0^T(T-t)\d W_t.}
+The deterministic integrand makes this centered Gaussian, and the It\^o isometry gives
+\BE{\Var\bpa{\int_0^T W_t\d t}=\int_0^T(T-t)^2\d t=\f{T^3}{3}.}
+Alternatively, integrate $\Cov(W_s,W_t)=\min(s,t)$ over $[0,T]^2$.
+
+% Source: continuous-time Markov processes and reverse diffusion.
+\section{Markov Generators and Kolmogorov Equations}
+
+\textbf{Function spaces}: $C_b$ denotes bounded continuous functions, $C^\infty$ smooth functions, and $C_c^\infty$ smooth compactly supported test functions. For example,
+\BE{h(x)=\BC{\exp(-1/(1-x^2)),&|x|<1,\\0,&|x|\geq1}}
+is smooth with compact support. Support is the closure of the set where a function is nonzero.
+
+\textbf{Transition density}: A Markov process admits a density $k(s,x;t,y)$ if
+\BE{\Pc{X_t\in A}{X_s=x}=\int_A k(s,x;t,y)\d y.}
+The associated transition operator is
+\BE{(P_{s,t}f)(x)=\Ec{f(X_t)}{X_s=x}=\int f(y)k(s,x;t,y)\d y.}
+
+\hl{\textbf{Infinitesimal generator}}: When the limit exists,
+\BE{(\calL_t f)(x)=\lim_{h\downarrow0}\f{\Ec{f(X_{t+h})}{X_t=x}-f(x)}h.}
+For the diffusion $\d X_t=b(t,X_t)\d t+\sigma(t,X_t)\d W_t$,
+\BE{\calL_t f=b(t,x)f'(x)+\f12a(t,x)f''(x),\qquad a=\sigma^2.}
+Smooth coefficients, appropriate growth conditions, and uniform ellipticity $a\geq a_0>0$ are standard sufficient hypotheses for the smooth density calculations used below; the generator formula itself does not require all of these density assumptions.
+
+\textit{Proof}: It\^o's formula gives
+\BE{f(X_{t+h})-f(X_t)=\int_t^{t+h}(\calL_s f)(X_s)\d s
+ +\int_t^{t+h}f'(X_s)\sigma(s,X_s)\d W_s.}
+Take conditional expectation, remove the martingale term, divide by $h$, and let $h\downarrow0$ using continuity and appropriate integrability.
+
+\textbf{Adjoint operator}: For a densely defined operator $A$ on a Hilbert space, $y\in D(A^*)$ if some $z$ satisfies $\ban{Ax,y}=\ban{x,z}$ for all $x\in D(A)$; then $A^*y=z$. In finite-dimensional Euclidean spaces, $A^*=A^\top$. In $L^2$, the pairing is $\ban{f,g}=\int fg$ (for real functions). Integration by parts gives $(\p_x)^*=-\p_x$ when boundary terms vanish.
+
+\textbf{Formal adjoint of the generator}:
+\BE{\calL_t^*g=-\p_x(bg)+\f12\p_{xx}(ag).}
+\textit{Proof}: For compactly supported smooth test functions,
+\BA{\int bf'g\d x&=-\int f\p_x(bg)\d x,\\
+ \f12\int af''g\d x&=\f12\int f\p_{xx}(ag)\d x.}
+Time is held fixed; the adjoint acts only in the spatial variable.
+
+\textbf{Generator differentiates expectations}: Under sufficient regularity,
+\BE{\ddx{t}\E{f(X_t)}=\E{(\calL_t f)(X_t)}=\int(\calL_t f)(x)p(t,x)\d x.}
+This follows by integrating It\^o's formula and taking expectations. Consequently,
+\BE{\int f(x)\p_t p(t,x)\d x=\int f(x)(\calL_t^*p)(t,x)\d x.}
+
+\hl{\textbf{Forward Kolmogorov / Fokker--Planck equation}}:
+\BE{\p_t p=\calL_t^*p=-\p_x(bp)+\f12\p_{xx}(ap).}
+It describes evolution of the density. The identity first holds weakly; if the density and coefficients are sufficiently smooth, it holds pointwise. In $d$ dimensions,
+\BE{\p_t p=-\sum_i\p_i(b_ip)+\f12\sum_{i,j}\p_i\p_j(a_{ij}p).}
+
+\textbf{Chapman--Kolmogorov equations}: For $s\leq u\leq t$,
+\BA{P_{s,t}&=P_{s,u}P_{u,t},\\
+ k(s,x;t,y)&=\int k(s,x;u,z)k(u,z;t,y)\d z.}
+\textit{Proof}: Condition first on $X_u$, then on $X_s$, and use the Markov and tower properties.
+
+\textbf{Backward Kolmogorov equation}: Fix the terminal $(t,y)$. Then
+\BE{\p_s k(s,x;t,y)+\calL_s^{(x)}k(s,x;t,y)=0.}
+In contrast, fixing the starting $(s,x)$ gives the forward equation
+\BE{\p_t k(s,x;t,y)=(\calL_t^*)^{(y)}k(s,x;t,y).}
+The backward generator acts on the starting space variable; the forward adjoint acts on the terminal space variable.
+
+\section{Time Reversal and Scores}
+
+\subsection{Continuous-Time Reverse Diffusion}
+
+\textbf{Reversed process}: Let $Y_s=X_{T-s}$ for $s\in[0,T]$, where $X$ has positive marginal density $p(t,x)$. Assume sufficient smoothness and nondegeneracy for the following time-reversal identities.
+
+\hl{\textbf{Reverse SDE}}: If $\d X_t=b(t,X_t)\d t+\sigma(t,X_t)\d W_t$ and $a=\sigma^2$, then
+\BE{\d Y_s=\bpa{-b(T-s,Y_s)+\f{\p_x(ap)(T-s,Y_s)}{p(T-s,Y_s)}}\d s
+ +\sigma(T-s,Y_s)\d\overline W_s.}
+Here $\overline W$ is Brownian in the reversed filtration, indexed by increasing reverse time $s$. The proof proceeds by finding the reversed transition density, its generator, and then identifying the SDE coefficients.
+
+\textbf{Reversed transition density}: Bayes' rule gives, for $s<t$,
+\BE{\widetilde k(s,x;t,y)=\f{p(T-t,y)k(T-t,y;T-s,x)}{p(T-s,x)}.}
+Indeed, the joint density of $X_{T-t}=y$ and $X_{T-s}=x$ is the numerator; dividing by the latter marginal gives the reversed conditional law.
+
+\textbf{Reversed generator}: Set $r=T-s$, and define
+\BE{N(h)=\int p(r-h,y)k(r-h,y;r,x)f(y)\d y.}
+Then $\widetilde P_{s,s+h}f(x)=N(h)/p(r,x)$ and $N(0)=p(r,x)f(x)$, because $k(r,y;r,x)$ is a delta kernel. Therefore
+\BE{(\calL_s^{\mathrm{rev}}f)(x)=\f{N'(0)}{p(r,x)}.}
+Differentiate using the forward equation for $p$ and the backward equation for the first time argument of $k$:
+\BA{N'(0)
+ &=-\int f(y)(\calL_r^*p)(r,y)\delta_x(y)\d y
+   +\int f(y)p(r,y)\calL_r^{(y)}\delta_x(y)\d y\\
+ &=-f(x)(\calL_r^*p)(r,x)+(\calL_r^*(pf))(r,x).
+}
+The last step uses adjoint duality (understood distributionally for the delta kernel). Thus
+\BE{\calL_s^{\mathrm{rev}}f=\f{\calL_r^*(pf)-f\calL_r^*p}{p}.}
+Expanding the numerator,
+\BA{-(bpf)'+f(bp)'&=-bp f',\\
+ \f12(apf)''-\f12 f(ap)''&=(ap)'f'+\f12apf'',}
+so
+\BE{\calL_s^{\mathrm{rev}}f=\bpa{-b+\f{(ap)'}p}f'+\f12af'',\qquad\text{evaluated at }r=T-s.}
+Matching drift and diffusion coefficients proves the reverse SDE.
+
+\textbf{Score form}: The score is $\p_x\log p$. Since $(ap)'/p=\p_xa+a\p_x\log p$,
+\BE{b^{\mathrm{rev}}=-b+\p_xa+a\p_x\log p.}
+For constant diffusion $a=\sigma^2$,
+\BE{\d Y_s=\bbb{-b(T-s,Y_s)+\sigma^2\p_x\log p(T-s,Y_s)}\d s+\sigma\d\overline W_s.}
+
+\textbf{Multidimensional reversal}: With $a=\sigma\sigma^\top$,
+\BE{b_i^{\mathrm{rev}}(s,x)=-b_i(T-s,x)
+ +\sum_j\p_j a_{ij}(T-s,x)+\sum_j a_{ij}(T-s,x)\p_j\log p(T-s,x).}
+In vector form this is $-b+\nabla\cdot a+a\nabla\log p$, evaluated at reversed time.
+
+\textbf{Reversibility}: A stationary process is reversible when its forward and reversed finite-dimensional laws agree. For a stationary scalar diffusion with density $\pi$, equality of drifts requires
+\BE{b=-b+a'+a(\log\pi)',\qquad\text{or}\qquad 2b=a'+a\p_x\log\pi.}
+Under the usual well-posedness conditions this is the zero-current detailed-balance condition.
+
+\subsection{Discrete-Time Reverse Diffusion}
+
+\textbf{Forward chain}: Let $X_0\sim p_0$ and
+\BE{X_{k+1}=X_k+\beta_{k+1}f(X_k)+\sqrt{\gamma_{k+1}}\epsilon_{k+1},\qquad
+ \epsilon_{k+1}\sim\calN(\mathbf0,\vbI).}
+Here $\beta$ is a drift step and $\gamma$ a noise variance. The joint density is $p_0(x_0)\prod_kp_{k+1\mid k}(x_{k+1}\mid x_k)$, and
+\BA{p_{k+1}(y)&=\int p_{k+1\mid k}(y\mid x)p_k(x)\d x,\\
+ p_{k\mid k+1}(x\mid y)&=\f{p_k(x)p_{k+1\mid k}(y\mid x)}{p_{k+1}(y)}.}
+
+\textbf{Small-step reverse approximation}: If the steps are small and log-densities and $f$ are sufficiently smooth, expand $\log p_k(x)$ near $y$ and replace nearby quantities to first order:
+\BE{\log p_k(x)\approx\log p_{k+1}(y)+\nabla\log p_{k+1}(y)^\top(x-y),\qquad f(x)\approx f(y).}
+Completing the square in
+\BE{-\f1{2\gamma_{k+1}}\bnm{y-x-\beta_{k+1}f(y)}^2+\nabla\log p_{k+1}(y)^\top(x-y)}
+gives
+\BE{p_{k\mid k+1}(x\mid y)\approx\calN\bpa{x;y-\beta_{k+1}f(y)+\gamma_{k+1}\nabla\log p_{k+1}(y),\gamma_{k+1}\vbI}.}
+This is a local approximation, not an exact Gaussian reverse law.
+
+\textbf{DDPM example}: The forward drift increment is $(\sqrt{1-\beta_{k+1}}-1)x$, with variance $\beta_{k+1}\vbI$. The approximate reverse mean is
+\BE{y-(\sqrt{1-\beta_{k+1}}-1)y+\beta_{k+1}\nabla\log p_{k+1}(y).}
+The exact reverse conditional mean follows from Tweedie's formula below.
+
+\subsection{Tweedie's Formulas}
+
+\textbf{Gaussian observation model}: Let $Y=X+\epsilon$, where $\epsilon\sim\calN(\mathbf0,\vbSigma)$ is independent of $X$ and $\vbSigma$ is positive definite. Under squared-error loss, the optimal Bayesian estimator is the posterior mean $\hat X(y)=\Ec{X}{Y=y}$.
+
+\hl{\textbf{Tweedie's formula}}:
+\BE{\Ec{X}{Y=y}=y+\vbSigma\nabla\log p_Y(y).}
+\textit{Proof}: Differentiate the Gaussian likelihood inside the marginal integral:
+\BA{\nabla\log p_Y(y)
+ &=\f{\int\nabla_y p_{Y\mid X}(y\mid x)P_X(\d x)}{p_Y(y)}\\
+ &=\Ec{\nabla_y\log p_{Y\mid X}(y\mid X)}{Y=y}\\
+ &=-\vbSigma^{-1}\bpa{y-\Ec{X}{Y=y}}.
+}
+Here $\nabla_y[-\frac12(y-x)^\top\vbSigma^{-1}(y-x)]=-\vbSigma^{-1}(y-x)$. The optimal denoiser moves the observation in the direction of the score. Equivalently,
+\BE{\nabla\log p_Y(y)=-\vbSigma^{-1}\Ec{\epsilon}{Y=y}.}
+
+\textbf{Denoising as score regression}: If $h_\theta$ minimizes $\E{\bnm{X-h_\theta(Y)}^2}$, then $s_\theta(y)=\vbSigma^{-1}(h_\theta(y)-y)$ estimates the score. Conversely, $h_\theta(y)=y+\vbSigma s_\theta(y)$ converts a score model to a denoiser.
+
+\textbf{Second-order Tweedie identity}:
+\BE{\Cov(X\mid Y=y)=\vbSigma+\vbSigma\nabla^2\log p_Y(y)\vbSigma.}
+
+\textbf{Generalized observations}: For $Y=F(X)+\epsilon$,
+\BA{\Ec{F(X)}{Y=y}&=y+\vbSigma\nabla\log p_Y(y),\\
+ \Cov(F(X)\mid Y=y)&=\vbSigma+\vbSigma\nabla^2\log p_Y(y)\vbSigma.}
+These identify posterior moments of $F(X)$, not of $X$. Even if $F$ is invertible, generally $\Ec{X}{Y=y}\ne F^{-1}(\Ec{F(X)}{Y=y})$.
+
+\textbf{Invertible linear observations}: If $Y=AX+b+\epsilon$ and $A$ is square and invertible,
+\BA{\Ec{X}{Y=y}&=A^{-1}\bpa{y-b+\vbSigma\nabla\log p_Y(y)},\\
+ \Cov(X\mid Y=y)&=A^{-1}\bpa{\vbSigma+\vbSigma\nabla^2\log p_Y(y)\vbSigma}A^{-\top}.}
+The inverse formulas require invertibility; a general rectangular observation does not determine all posterior moments of $X$ this way.
+
+\textbf{DDPM reverse moments}: For $X_{k+1}=\sqrt{\alpha_{k+1}}X_k+\sqrt{\beta_{k+1}}\epsilon$,
+\BA{\Ec{X_k}{X_{k+1}=y}&=\f1{\sqrt{\alpha_{k+1}}}\bpa{y+\beta_{k+1}\nabla\log p_{k+1}(y)},\\
+ \Cov(X_k\mid X_{k+1}=y)&=\f{\beta_{k+1}}{\alpha_{k+1}}\vbI
+ +\f{\beta_{k+1}^2}{\alpha_{k+1}}\nabla^2\log p_{k+1}(y).}
+The covariance has a Hessian correction. In the continuous-time limit this is higher order, while the score remains in the drift. Replacing the covariance by $\beta_{k+1}\vbI$ is a small-step approximation.
+
+\textbf{Noise and score parameterizations}: For the full forward marginal $X_t=\sqrt{\bar\alpha_t}X_0+\sqrt{1-\bar\alpha_t}\epsilon$,
+\BE{\nabla\log p_t(x)=-\f1{\sqrt{1-\bar\alpha_t}}\Ec{\epsilon}{X_t=x}.}
+Thus predicting noise and estimating the score are equivalent after rescaling. Substituting into the exact reverse mean gives the DDPM parameterization
+\BE{X_{t-1}=\f1{\sqrt{\alpha_t}}\bpa{X_t-\f{\beta_t}{\sqrt{1-\bar\alpha_t}}\epsilon_\theta(X_t,t)}+\sigma_t Z.}
+
+\section{Score Matching and Conditional Generation}
+
+\textbf{Continuous forward noising}: Consider
+\BE{\d X_t=-\f12X_t\d t+\d W_t,\qquad X_0\sim p_0(\cdot\mid y).}
+The integrating factor $e^{t/2}$ gives
+\BE{X_t=e^{-t/2}X_0+\int_0^t e^{-(t-s)/2}\d W_s,\qquad
+ X_t\mid X_0\sim\calN(\alpha_tX_0,\sigma_t^2\vbI),}
+where $\alpha_t=e^{-t/2}$ and $\sigma_t^2=1-e^{-t}$. In this section $\alpha_t$ denotes continuous-time signal amplitude, rather than the discrete DDPM variance-retention factor. The marginal approaches a standard Gaussian.
+
+\textbf{Reverse conditional diffusion}: With reverse time $s$,
+\BE{\d\overline X_s=\bbb{\f12\overline X_s+\nabla\log p_{T-s}(\overline X_s\mid y)}\d s+\d\overline W_s,
+ \qquad\overline X_0\sim p_T(\cdot\mid y).}
+Learning the conditional score makes this sampling equation usable.
+
+\hl{\textbf{Explicit versus denoising score matching}}: For each fixed $t>0$,
+\BA{\calL_{\mathrm{ESM}}(s)&=\Ep{X_t}{\bnm{s(X_t,t)-\nabla\log p_t(X_t)}^2},\\
+ \calL_{\mathrm{DSM}}(s)&=\Ep{X_0,X_t}{\bnm{s(X_t,t)-\nabla\log p_t(X_t\mid X_0)}^2}.
+}
+These differ by a constant independent of $s$. More precisely,
+\BE{\calL_{\mathrm{DSM}}(s)=\calL_{\mathrm{ESM}}(s)
+ +\E{\bnm{\nabla\log p_t(X_t\mid X_0)-\nabla\log p_t(X_t)}^2}.}
+\textit{Proof}: Differentiating $p_t(x)=\int p_t(x\mid x_0)p_0(x_0)\d x_0$ gives
+\BE{\Ec{\nabla\log p_t(X_t\mid X_0)}{X_t}=\nabla\log p_t(X_t).}
+Expand the squared losses and use this identity on their cross terms. Equivalently, use the orthogonal decomposition of a regression target into its conditional mean and residual.
+
+\textbf{Tractable denoising target}: The known forward kernel gives
+\BE{\nabla_{x_t}\log p_t(x_t\mid x_0)=-\f{x_t-\alpha_tx_0}{\sigma_t^2}.}
+For conditional generation, train on triples $(x_0,y,t)$, retain $y$ in the predictor, and apply the same identity conditionally on $y$.
+
+\textbf{Classifier guidance}: Bayes' rule implies
+\BE{\nabla_x\log p_t(x\mid y)=\nabla_x\log p_t(x)+\nabla_x\log p_t(y\mid x).}
+An unconditional score model plus a noisy-input classifier therefore yields the conditional score. Guidance strength can be adjusted by scaling the classifier gradient.
+
+\textbf{Classifier-free conditional and unconditional training}: Let $\tau\in\{\varnothing,\mathrm{id}\}$ either drop or keep the condition, and use one network $s(x,\tau(y),t)$. With a positive cutoff $t_0$,
+\BE{\ell(x_0,y;s)=\f1{T-t_0}\int_{t_0}^T
+ \Ep{\tau,\,X_t\sim\calN(\alpha_tx_0,\sigma_t^2\vbI)}
+ {\bnm{s(X_t,\tau(y),t)-\nabla\log p_t(X_t\mid x_0)}^2}\d t.}
+The population minimizer over a network class $\calF$ minimizes $\calL(s)=\E{\ell(X_0,Y;s)}$; its empirical counterpart minimizes $n^{-1}\sum_i\ell(x_i,y_i;s)$. The cutoff avoids score blow-up as $t\downarrow0$. Both conditional and dropped-condition losses are denoising regression problems.
+
+% Source: Ornstein--Uhlenbeck processes and their discrete approximations.
+\section{Ornstein--Uhlenbeck Processes and Discretization}
+
+\textbf{Stationary Gauss--Markov process}: A process is Gaussian if every finite vector $(X_{t_1},\dots,X_{t_n})$ is jointly normal, Markov if its future conditional law depends on the present rather than the entire past, and weakly stationary if
+\BE{\E{X_t}=\mu,\qquad\Cov(X_t,X_{t+\tau})=R(\tau).}
+For Gaussian processes, mean and covariance determine all finite-dimensional distributions.
+
+\subsection{Autoregressive Processes}
+
+\textbf{AR(1)}: The recursion
+\BE{X_n=\phi X_{n-1}+c+\epsilon_n,\qquad\epsilon_n\overset{\mathrm{iid}}\sim\calN(0,\sigma_\epsilon^2)}
+is the discrete analogue of a scalar OU diffusion. The DDPM forward chain is a time-varying AR(1), becoming constant-coefficient when $\beta_t$ is constant.
+
+\textbf{Stationary moments}: For nondegenerate innovations independent of the past, a finite-variance stationary causal solution requires $|\phi|<1$ and has
+\BE{\mu=\f c{1-\phi},\qquad\Var(X_n)=\f{\sigma_\epsilon^2}{1-\phi^2},\qquad
+ R(k)=\phi^{|k|}\f{\sigma_\epsilon^2}{1-\phi^2}.}
+The mean equation is $\mu=\phi\mu+c$; the variance equation is $v=\phi^2v+\sigma_\epsilon^2$; conditioning on the past gives the covariance recursion. Stationarity also requires initializing in the invariant distribution.
+
+\textbf{Conditional distribution}: Iteration gives
+\BE{X_n=\phi^nX_0+c\sum_{j=0}^{n-1}\phi^j+\sum_{j=1}^n\phi^{n-j}\epsilon_j,}
+so
+\BE{X_n\mid X_0=x_0\sim\calN\bpa{\mu+\phi^n(x_0-\mu),\sigma_\epsilon^2\f{1-\phi^{2n}}{1-\phi^2}}.}
+For a fixed initial value this is generally nonstationary, but converges to the invariant Gaussian when $|\phi|<1$.
+
+\subsection{OU Solutions and Stationarity}
+
+\hl{\textbf{Ornstein--Uhlenbeck SDE}}:
+\BE{\d X_t=\theta(\mu-X_t)\d t+\sigma\d W_t,\qquad\theta>0.}
+Here $\theta$ is the mean-reversion rate, $\mu$ the long-run mean, and $\sigma$ the diffusion coefficient.
+
+\textbf{Explicit solution}: Applying the product rule to $e^{\theta t}X_t$ gives
+\BA{\d(e^{\theta t}X_t)&=\theta\mu e^{\theta t}\d t+\sigma e^{\theta t}\d W_t,\\
+ X_t&=\mu+(X_0-\mu)e^{-\theta t}+\sigma\int_0^t e^{-\theta(t-s)}\d W_s.
+}
+The stochastic integral is centered Gaussian with variance $\sigma^2(1-e^{-2\theta t})/(2\theta)$ by the It\^o isometry. Thus
+\BE{X_t\mid X_0=x_0\sim\calN\bpa{\mu+(x_0-\mu)e^{-\theta t},\f{\sigma^2}{2\theta}(1-e^{-2\theta t})}.}
+For deterministic $X_0$, the conditional covariance is
+\BE{\Cov(X_s,X_t\mid X_0)=\f{\sigma^2}{2\theta}\bpa{e^{-\theta|t-s|}-e^{-\theta(t+s)}}.}
+If $X_0\sim\calN(\mu,\sigma^2/(2\theta))$ independently of future increments, the process is stationary and its covariance is $\sigma^2e^{-\theta|t-s|}/(2\theta)$.
+
+\textbf{Standard noising example}: For $\theta=1/2$, $\mu=0$, $\sigma=1$,
+\BE{X_t\mid X_0=x_0\sim\calN(e^{-t/2}x_0,1-e^{-t}),\qquad p_\infty=\calN(0,1).}
+
+\textbf{Stationary density from Fokker--Planck}: A stationary OU density satisfies
+\BE{0=-\p_x\bpa{\theta(\mu-x)p_*(x)}+\f{\sigma^2}2p_*''(x).}
+Define probability current $J(x)=\theta(\mu-x)p_*(x)-\frac{\sigma^2}2p_*'(x)$. Stationarity implies $J'=0$. With vanishing current at infinity, $J=0$, so
+\BE{\f{p_*'(x)}{p_*(x)}=\f{2\theta}{\sigma^2}(\mu-x),\qquad
+ \log p_*(x)=\f{2\theta}{\sigma^2}\bpa{\mu x-\f{x^2}2}+C.}
+Normalization gives $p_*=\calN(\mu,\sigma^2/(2\theta))$.
+
+\subsection{Exact Sampling and Euler--Maruyama}
+
+\textbf{Exact sampled OU is AR(1)}: For $Y_n=X_{n\Delta}$,
+\BE{Y_{n+1}=aY_n+b+\eta_{n+1},\qquad
+ a=e^{-\theta\Delta},\quad b=\mu(1-a),\quad
+ \eta_n\overset{\mathrm{iid}}\sim\calN\bpa{0,\f{\sigma^2}{2\theta}(1-a^2)}.}
+Conversely, an AR(1) with $0<a<1$, intercept $b$, and innovation variance $\tau^2$ embeds in an OU process on a grid of width $\Delta$ by choosing
+\BE{\theta=-\f{\log a}\Delta,\qquad\mu=\f b{1-a},\qquad\sigma^2=\f{2\theta\tau^2}{1-a^2}.}
+With matching initial laws, the sampled finite-dimensional distributions coincide.
+
+\hl{\textbf{Euler--Maruyama approximation}}: For $\d X_t=b(t,X_t)\d t+\sigma(t,X_t)\d W_t$, set $t_n=n\Delta$, $Y_0=X_0$, and
+\BE{Y_{n+1}=Y_n+b(t_n,Y_n)\Delta+\sigma(t_n,Y_n)\sqrt\Delta Z_{n+1},\qquad Z_n\overset{\mathrm{iid}}\sim\calN(0,1).}
+This freezes each integrand at the left endpoint of a time step. For OU,
+\BE{Y_{n+1}=(1-\theta\Delta)Y_n+\theta\mu\Delta+\sigma\sqrt\Delta Z_{n+1}.}
+The exact and Euler AR parameters agree to first order in $\Delta$.
+
+\textbf{Continuous-time limit of AR(1)}: Let $\Delta_m=T/m$ and
+\BE{Y_{n+1}^{(m)}=(1-\theta\Delta_m)Y_n^{(m)}+\theta\mu\Delta_m+\sigma\sqrt{\Delta_m}Z_{n+1}^{(m)}.}
+With a fixed square-integrable initial law independent of future noise, the piecewise-linear interpolation converges weakly in $C([0,T])$ to the OU process. This is Euler--Maruyama convergence for the globally Lipschitz OU coefficients.
+
+\textbf{DDPM-to-OU limit}: On a grid $h_N=T/N$, take $\beta_{k+1}^{(N)}=1-e^{-ch_N}$ and
+\BE{X_{k+1}^{(N)}=\sqrt{1-\beta_{k+1}^{(N)}}X_k^{(N)}+\sqrt{\beta_{k+1}^{(N)}}\epsilon_{k+1}.}
+These are exactly the grid transitions of
+\BE{\d X_t=-\f c2X_t\d t+\sqrt c\d W_t.}
+Indeed, the OU transition has signal factor $e^{-ch_N/2}$ and noise variance $1-e^{-ch_N}$. The grid interpolations converge to the continuous process; piecewise-constant interpolations may be viewed in the space of c\`adl\`ag paths.
+
+\textbf{Exact continuous-time embedding of any DDPM schedule}: For grid width $h$ and $0<\beta_{k+1}<1$, define
+\BE{\lambda_h(t)=-\f1h\log(1-\beta_{k+1}),\qquad t\in[kh,(k+1)h).}
+Then
+\BE{\d X_t=-\f12\lambda_h(t)X_t\d t+\sqrt{\lambda_h(t)}\d W_t}
+has exactly the DDPM transition kernels at the grid points. Matching initial laws therefore gives matching joint laws on the grid. If these intensities converge uniformly to a continuous function $\beta(t)$, the limiting variance-preserving SDE is
+\BE{\d X_t=-\f12\beta(t)X_t\d t+\sqrt{\beta(t)}\d W_t.}
+
+% Source: Holder functions and approximation of scores by ReLU networks.
+\section{Smoothness and Neural Score Approximation}
+
+\subsection{H\"older Spaces}
+
+\textbf{Smoothness scales}: H\"older spaces control pointwise differences in a worst-case norm; Sobolev spaces measure derivatives through integral norms; Besov spaces measure finite differences across step sizes in $L^p$ norms.
+
+\textbf{Lipschitz continuity}: A function is Lipschitz if some $C<\infty$ satisfies
+\BE{|f(x)-f(y)|\leq C\bnm{x-y}\quad\text{for all }x,y.}
+Continuity alone does not imply Lipschitz continuity: $f(x)=\sqrt{|x|}$ fails to be Lipschitz at zero.
+
+\textbf{H\"older continuity}: For $0<\beta\leq1$,
+\BE{|f(x)-f(y)|\leq C\bnm{x-y}^{\beta}.}
+For example, $\sqrt{|x|}$ is $1/2$-H\"older with constant one. At exponent zero the difference bound amounts to bounded oscillation (and, after fixing a reference value, boundedness).
+
+\textbf{Exponent greater than one forces constancy}: If the displayed inequality holds with $\beta>1$ on an interval, then
+\BE{\bab{\f{f(x+h)-f(x)}h}\leq C|h|^{\beta-1}\to0.}
+Thus $f'=0$ and $f$ is constant. The same conclusion holds on an open connected domain in $\bbR^d$ by connecting points with polygonal paths.
+
+\textbf{Multi-index notation}: For $\alpha=(\alpha_1,\dots,\alpha_d)\in\bbN_0^d$, define $|\alpha|=\sum_i\alpha_i$ and
+\BE{D^\alpha f=\f{\p^{|\alpha|}f}{\p x_1^{\alpha_1}\cdots\p x_d^{\alpha_d}}.}
+
+\hl{\textbf{H\"older space}}: Use the convention $s=m+\beta$, $m=\lceil s\rceil-1$, $0<\beta\leq1$. Then $C^s(\Omega)$ consists of bounded functions with bounded derivatives through order $m$, whose order-$m$ derivatives are $\beta$-H\"older. The norm is
+\BE{\bnm{f}_{C^s(\Omega)}=
+ \max_{|\alpha|\leq m}\bnm{D^\alpha f}_\infty+
+ \max_{|\alpha|=m}\sup_{x\ne y}\f{|D^\alpha f(x)-D^\alpha f(y)|}{\bnm{x-y}_2^\beta}.}
+Under this convention, integer $s$ denotes $C^{s-1,1}$ rather than the classical continuously differentiable $C^s$ class. A H\"older ball $\calH^s(\Omega,B)$ consists of functions with this norm at most $B$.
+\BI{
+ \item If $m=0$, this is bounded H\"older continuity; $\beta=1$ gives bounded Lipschitz functions.
+ \item On convex domains, bounded higher derivatives control lower-order differences by the mean-value theorem, so no separate H\"older seminorms are needed for lower orders.
+ \item The notation $a\lesssim b$ suppresses a constant. H\"older regularity gives $\bnm{\Delta_hD^\alpha f}_\infty\lesssim\bnm h^\beta$; Besov regularity replaces the supremum norm with an $L^p$ norm and controls scales.
+ \item Replacing $\bnm{x-y}_2$ by $\bnm{x-y}_\infty$ changes seminorm bounds by at most $d^{\beta/2}$.
+ \item Conditional-density assumptions often take $p(x\mid y)\in\calH^s(\bbR^d\times[0,1]^{d_y},B)$, controlling both spatial and conditioning variables.
+}
+
+\textbf{Nesting of H\"older spaces}: On a bounded convex domain, $s>s'>0$ implies $C^s(\Omega)\subseteq C^{s'}(\Omega)$, with
+\BE{\bnm f_{C^{s'}(\Omega)}\leq C(\Omega,d,s,s')\bnm f_{C^s(\Omega)}.}
+\textit{Proof}: Write $s=m+\beta$, $s'=m'+\beta'$, and $D=\operatorname{diam}(\Omega)$. If $m'=m$, the lower seminorm is bounded by the higher one times $D^{\beta-\beta'}$. If $m'<m$, let $g=D^\alpha f$ with $|\alpha|=m'$ and $K=\bnm f_{C^s}$. Then $\bnm{\nabla g}_2\leq\sqrt dK$ and convexity gives
+\BE{|g(x)-g(y)|\leq\sqrt dK\bnm{x-y}_2,\qquad
+ \f{|g(x)-g(y)|}{\bnm{x-y}_2^{\beta'}}\leq\sqrt dK D^{1-\beta'}.}
+Together with the derivative bounds, this proves the claim.
+
+\subsection{ReLU Approximation of Conditional Scores}
+
+\textbf{Network class}: A ReLU network takes $(x,y,t)\in\bbR^{d+d_y+1}$ to a vector in $\bbR^d$ through affine maps and coordinatewise activations $\rho(z)=\max(z,0)$. Write $\calF(M_t,W,\kappa,L,K)$ for a class with depth $L$, maximum hidden width $W$, entrywise weight and bias bound $\kappa$, at most $K$ nonzero parameters, and output bound $\sup_{x,y}\bnm{s(x,y,t)}_\infty\leq M_t$.
+
+\textbf{Approximation question}: Given a $\beta$-H\"older conditional density, how large a network is needed to approximate $\nabla_x\log p_t(x\mid y)$ uniformly in $y$ and in $t\in[t_0,T]$? Here $p_t$ is obtained by the OU noising kernel, with $\alpha_t=e^{-t/2}$ and $\sigma_t^2=1-e^{-t}$.
+
+\textbf{Score approximation bound (as stated in the notes)}: Suppose
+\BE{p(x\mid y)\in\calH^\beta(\bbR^d\times[0,1]^{d_y},B),\qquad
+ p(x\mid y)\leq C_1\exp(-C_2\bnm x_2^2/2).}
+For sufficiently large resolution parameter $N$, an appropriate ReLU network satisfies a bound of the form
+\BE{\int\bnm{s(x,y,t)-\nabla\log p_t(x\mid y)}_2^2p_t(x\mid y)\d x
+ =\calO\bpa{\f{B^2}{\sigma_t^4}N^{-\beta/(d+d_y)}(\log N)^{d+\beta/2+1}}.}
+This is an approximation statement, not a finite-sample estimation bound. Constants depend on the fixed regularity and tail parameters. The Gaussian upper bound gives tail decay, not compact support.
+
+\textbf{Time truncation}: Choose $t_0=N^{-C_\sigma}$. For $0<t\leq1$, $e^{-t}\leq1-t+t^2/2$, so
+\BE{\sigma_t^2=1-e^{-t}\geq t/2,\qquad\f1{\sigma_{t_0}^4}\leq4N^{2C_\sigma}.}
+Thus the first error bound is $\widetilde{\calO}(N^{2C_\sigma-\beta/(d+d_y)})$ at $t_0$, which tends to zero if $C_\sigma<\beta/[2(d+d_y)]$. Taking $T=C_\alpha\log N$ gives
+\BE{\alpha_T=N^{-C_\alpha/2},\qquad\sigma_T^2=1-N^{-C_\alpha}.}
+
+\textbf{Network sizes recorded with the bound}:
+\BA{M_t&=\calO\bpa{\f{\sqrt{\log N}}{\sigma_t^2}},&
+ W&=\calO(N\log^7N),\\
+ K&=\calO(N\log^9N),&L&=\calO(\log^4N),\\
+ \kappa&=\exp\bpa{\calO(\log^4N)}.&&}
+Unconditional diffusion corresponds to $d_y=0$.
+
+\textbf{Stronger density assumption}: Suppose
+\BE{p(x\mid y)=e^{-C_2\bnm x_2^2/2}f(x,y),\qquad
+ f\in\calH^\beta(\bbR^d\times[0,1]^{d_y},B),\qquad f(x,y)\geq C>0.}
+Then
+\BE{Ce^{-C_2\bnm x_2^2/2}\leq p(x\mid y)\leq Be^{-C_2\bnm x_2^2/2}.}
+The stronger approximation bound recorded in the notes is
+\BE{\int\bnm{s(x,y,t)-\nabla\log p_t(x\mid y)}_2^2p_t(x\mid y)\d x
+ =\calO\bpa{\f{B^2}{\sigma_t^2}N^{-2\beta/(d+d_y)}(\log N)^{\beta+1}},}
+with comparable network complexity and the same type of time cutoffs. These rate statements are retained in their informal lecture-note form; the source does not give a full theorem reference or all parameter dependencies.
+
+% Source: normalizing flows; CNFs and flow matching.
+\section{Normalizing Flows}
+
+\textbf{Generative transformation}: Start with $Z\sim p_0$, an easy-to-sample base distribution with known density, and learn an invertible map $T_\theta:\bbR^d\to\bbR^d$. The output is $X=T_\theta(Z)$ with distribution $(T_\theta)_\#p_0$. The goal is to match $p_{\mathrm{data}}$. This transports probability measures; it is optimal transport only when an additional transport-cost optimization is imposed.
+
+\textbf{$C^1$ diffeomorphism}: A bijection $T:U\to V$ between open subsets of $\bbR^d$ such that both $T$ and $T^{-1}$ are continuously differentiable.
+
+\hl{\textbf{Multivariate change of variables}}: Let $J_T(z)=\p T(z)/\p z$. For integrable $f$,
+\BE{\int_V f(x)\d x=\int_U f(T(z))|\det J_T(z)|\d z.}
+Consequently, if $X=T(Z)$,
+\BA{p_X(x)&=p_Z(T^{-1}(x))|\det J_{T^{-1}}(x)|,\\
+ p_X(T(z))&=\f{p_Z(z)}{|\det J_T(z)|}.}
+The Jacobian determinant measures local volume change; the inverse determinant compensates the density.
+
+\textbf{Maximum-likelihood training}: The flow likelihood is
+\BE{\log p_\theta(x)=\log p_0(T_\theta^{-1}(x))+\log|\det J_{T_\theta^{-1}}(x)|,}
+and the negative log-likelihood objective is $\calL_{\mathrm{NLL}}(\theta)=-\Ep{X\sim p_{\mathrm{data}}}{\log p_\theta(X)}$.
+
+\textbf{Composition}: Use $T_\theta=T_K\circ\cdots\circ T_1$ and $z_k=T_k(z_{k-1})$. The log-Jacobian contributions add:
+\BE{\log p_\theta(z_K)=\log p_0(z_0)-\sum_{k=1}^K\log|\det J_{T_k}(z_{k-1})|.}
+Conditional generation uses $X=T_\theta(Z;y)$, requiring invertibility in $Z$ for each fixed condition $y$.
+
+\subsection{Continuous Normalizing Flows}
+
+\textbf{Continuous normalizing flow (CNF)}: Parameterize a time-dependent velocity field $v_\theta:[0,1]\times\bbR^d\to\bbR^d$ and solve
+\BE{\ddx{t}X_t=v_\theta(t,X_t),\qquad X_t=X_0+\int_0^t v_\theta(s,X_s)\d s.}
+Let $p_{\theta,t}$ denote the law's density at time $t$.
+
+\textbf{Global existence and uniqueness}: If $v$ is continuous in time and globally Lipschitz in space uniformly over $[0,1]$,
+\BE{\bnm{v(t,x)-v(t,y)}\leq L\bnm{x-y},}
+then every initial condition $(t_0,x_0)$ has a unique solution throughout $[0,1]$. Continuity alone in space would not guarantee uniqueness.
+
+\textbf{Two-time flow map}: Let $T_{t_0\to t}(x_0)=X_t^{t_0,x_0}$. Uniqueness implies injectivity: two solutions meeting at a time must agree backward and forward. Solving backward from any terminal point gives surjectivity. Thus
+\BE{T_{t_0\to t}^{-1}=T_{t\to t_0},\qquad
+ T_{t\to t_0}(x)=x-\int_{t_0}^t v(s,X_s^{t,x})\d s.}
+The shorthand $T_t$ means $T_{0\to t}$. With sufficient spatial differentiability of $v$, these are diffeomorphisms, so the density formulas apply.
+
+\hl{\textbf{Continuity equation}}: The density transported by the ODE satisfies
+\BE{\p_t p_t+\nabla\cdot(p_tv_t)=0,
+ \qquad\nabla\cdot(p_tv_t)=\sum_i\p_i(p_tv_{t,i}).}
+This is the zero-diffusion case of Fokker--Planck.
+
+\textbf{Vector-calculus identities}: All gradients below are spatial. For $F:\bbR^d\to\bbR^d$ and $g:\bbR^d\to\bbR$,
+\BE{\nabla\cdot(gF)=g\nabla\cdot F+F^\top\nabla g,
+ \qquad \Delta f=\nabla\cdot\nabla f=\sum_i\p_{ii}f=\tr(\nabla^2f).}
+For a differentiable path $X_t$,
+\BE{\ddx{t}f(t,X_t)=\p_t f(t,X_t)+\nabla f(t,X_t)^\top\dot X_t.}
+The divergence product rule follows by applying the ordinary product rule to each coordinate and summing.
+
+\hl{\textbf{Instantaneous change of variables}}: Along a CNF trajectory, wherever $p_{\theta,t}>0$,
+\BE{\ddx{t}\log p_{\theta,t}(X_t)=-\nabla\cdot v_\theta(t,X_t)
+ =-\tr\bpa{\pypx{v_\theta}{x}(t,X_t)}.}
+\textit{Proof}: The continuity equation gives $\p_t p=-v^\top\nabla p-p\nabla\cdot v$. Along the trajectory, the chain-rule term $\nabla p^\top\dot X$ cancels the first term, leaving $\frac{\d}{\d t}p(t,X_t)=-p\nabla\cdot v$. Divide by $p$.
+
+\textbf{CNF data likelihood}: Integrating gives
+\BE{\log p_{\theta,1}(X_1)=\log p_0(X_0)-\int_0^1\nabla\cdot v_\theta(t,X_t)\d t.}
+For a data point $X_1=x$, solve the ODE backward to obtain $X_0=T_1^{-1}(x)$ and accumulate the divergence along that trajectory. Sampling only requires a forward ODE solve from $X_0\sim p_0$, whereas maximum-likelihood training requires differentiating through the inverse trajectory and divergence integral.
+
+\section{Flow Matching}
+
+\textbf{Probability path}: Choose $(p_t)_{t\in[0,1]}$ connecting a base distribution $p_0$ to $p_1=p_{\mathrm{data}}$. The aim is to learn a velocity field generating this path through the continuity equation, while retaining CNF-style ODE sampling.
+
+\textbf{Coupling}: A coupling $\pi\in\Pi(p_0,p_1)$ is a joint law of $(X_0,X_1)$ with the specified marginals. Independent pairing uses $\pi(x_0,x_1)=p_0(x_0)p_1(x_1)$; transport-based pairings are another option.
+
+\textbf{Differentiable interpolation}: Given a coupling, set $X_t=\psi_t(X_0,X_1)$, for example
+\BE{X_t=(1-t)X_0+tX_1.}
+The path is random because its endpoints are random, even though it is differentiable in time for each sampled pair.
+
+\textbf{Stochastic interpolant}: More generally, let $Z\sim\calN(\mathbf0,\vbI)$ be independent of $(X_0,X_1)$ and define
+\BE{X_t=I(t,X_0,X_1)+\gamma(t)Z,}
+where $I(0,x_0,x_1)=x_0$, $I(1,x_0,x_1)=x_1$, and $\gamma(0)=\gamma(1)=0$. Its samplewise velocity is
+\BE{U_t=\dot X_t=\p_t I(t,X_0,X_1)+\dot\gamma(t)Z.}
+The same Gaussian $Z$ is used throughout the path; it is not a Wiener process.
+
+\textbf{Interpolation with terminal smoothing}: For $\sigma_{\min}>0$, one can use
+\BE{X_t=\bpa{1-(1-\sigma_{\min})t}X_0+tX_1.}
+Then the terminal variable is $\sigma_{\min}X_0+X_1$. With an independent standard Gaussian base, its distribution is a Gaussian-smoothed data distribution.
+
+\textbf{Samplewise versus marginal velocity}: For linear interpolation, $U_t=X_1-X_0$ is constant along a sampled path, but remains random conditional on $(t,X_t)$. The velocity field that transports the marginals is
+\BE{u_t(x)=\Ec{U_t}{X_t=x}.}
+
+\textbf{Weak continuity equation}: For a smooth compactly supported test function $\varphi$, the continuity equation is equivalent, under appropriate regularity, to
+\BE{\ddx{t}\int\varphi(x)p_t(x)\d x=\int\nabla\varphi(x)^\top u_t(x)p_t(x)\d x.}
+Equivalently, $\frac{\d}{\d t}\E{\varphi(X_t)}=\E{\nabla\varphi(X_t)^\top u_t(X_t)}$. Integration by parts transfers the derivative on $p_tu_t$ to the smooth test function.
+
+\hl{\textbf{Marginal velocity theorem}}: If differentiation under expectation is justified and $u_t(x)=\Ec{\dot X_t}{X_t=x}$, then the marginals of the interpolating process satisfy the weak continuity equation with velocity $u_t$.
+
+\textit{Proof}: The chain rule and tower property give
+\BA{\ddx{t}\E{\varphi(X_t)}
+ &=\E{\nabla\varphi(X_t)^\top U_t}\\
+ &=\E{\nabla\varphi(X_t)^\top\Ec{U_t}{X_t}}\\
+ &=\int\nabla\varphi(x)^\top u_t(x)p_t(x)\d x.
+}
+With enough regularity, integration by parts also yields the strong PDE. When the corresponding ODE and continuity equation are well posed, solving the ODE with this velocity reproduces the desired marginals.
+
+\textbf{Linear-interpolation identities}: For $0<t<1$,
+\BA{u_t(x)&=\Ec{X_1-X_0}{X_t=x}\\
+ &=\f{\Ec{X_1}{X_t=x}-x}{1-t}
+ =\f{x-\Ec{X_0}{X_t=x}}t.}
+For independent $X_0\sim\calN(\mathbf0,\vbI)$ and $X_1\sim p_1$, Tweedie's identity gives
+\BE{\Ec{X_0}{X_t=x}=-(1-t)\nabla\log p_t(x),\qquad
+ u_t(x)=\f{x+(1-t)\nabla\log p_t(x)}t.}
+Thus this velocity also implicitly contains score information.
+
+\textbf{Flow-matching loss}: With $t$ sampled from a chosen time distribution, usually uniform,
+\BE{\calL_{\mathrm{FM}}(\theta)=\Ep{t,X_t}{\bnm{v_\theta(t,X_t)-u_t(X_t)}^2}.}
+The marginal velocity is generally unknown, but the samplewise target is available.
+
+\hl{\textbf{Conditional flow matching (CFM)}}:
+\BE{\calL_{\mathrm{CFM}}(\theta)=\E{\bnm{v_\theta(t,X_t)-U_t}^2}.}
+The unrestricted population minimizer is $v^*(t,x)=\Ec{U_t}{t,X_t=x}=u_t(x)$, and
+\BE{\calL_{\mathrm{CFM}}(\theta)=\calL_{\mathrm{FM}}(\theta)+\E{\bnm{U_t-u_t(X_t)}^2}.}
+\textit{Proof}: Add and subtract $u_t(X_t)$ inside the square. The cross term vanishes after conditioning on $(t,X_t)$, since the residual $U_t-u_t(X_t)$ has conditional mean zero. The additional term is independent of $\theta$, so the two objectives have the same gradients and minimizers where differentiation is justified.
+
+\textbf{Minibatch optimal-transport coupling}: Draw $B$ source samples and $B$ target samples. Form the cost matrix and solve the assignment problem:
+\BE{C_{ij}=\bnm{x_0^{(i)}-x_1^{(j)}}^2,\qquad
+ \sigma^*\in\argmin_{\sigma\in S_B}\sum_{i=1}^B\bnm{x_0^{(i)}-x_1^{(\sigma(i))}}^2.}
+The assignment can be solved by the Hungarian algorithm; matched pairs then define interpolation targets. This minimizes transport cost within the minibatch.
+
+% Source: energy-based models and Langevin dynamics (end of PDF).
+\section{Energy-Based Models and Langevin Sampling}
+
+\textbf{Energy-based model}: A target distribution has the form
+\BE{\pi(x)=\f1Z e^{-E(x)},\qquad Z=\int e^{-E(x)}\d x.}
+Even when the normalizing constant is unknown, the score is available:
+\BE{\nabla\log\pi(x)=-\nabla E(x).}
+
+\hl{\textbf{Overdamped Langevin diffusion}}:
+\BE{\d X_t=\nabla\log\pi(X_t)\d t+\sqrt2\d W_t.}
+Its generator and formal adjoint are
+\BA{\calL f&=\nabla\log\pi\cdot\nabla f+\Delta f,\\
+ \calL^*p&=-\nabla\cdot(p\nabla\log\pi)+\Delta p.}
+Therefore its Fokker--Planck equation is $\p_t p=\calL^*p$.
+
+\textbf{Invariant target}: Since $\pi\nabla\log\pi=\nabla\pi$,
+\BE{\calL^*\pi=-\nabla\cdot(\nabla\pi)+\Delta\pi=0.}
+Under suitable boundary and well-posedness conditions, $\pi$ is stationary. Convergence to $\pi$ from arbitrary initial laws additionally needs ergodicity assumptions; the stationary-density calculation alone does not establish convergence.
+
+\textbf{Unadjusted Langevin algorithm (ULA)}: Euler--Maruyama with step size $\eta>0$ gives
+\BE{X_{k+1}=X_k+\eta\nabla\log\pi(X_k)+\sqrt{2\eta}\epsilon_k,
+ \qquad\epsilon_k\overset{\mathrm{iid}}\sim\calN(\mathbf0,\vbI).}
+A finite step generally introduces discretization bias. A Metropolis--Hastings correction removes the stationary-distribution bias when the resulting chain is valid.
+
+\textbf{Markov chain Monte Carlo}: Construct a Markov chain with the desired invariant distribution. Detailed balance,
+\BE{\pi_iP_{ij}=\pi_jP_{ji},}
+is sufficient for stationarity, since summing over $i$ gives $\sum_i\pi_iP_{ij}=\pi_j$.
+
+\textbf{Metropolis--Hastings}: Suppose $\pi_i=b_i/B$ with $b_i>0$ and unknown or expensive $B=\sum_i b_i$. From state $i$, propose $j$ using a transition probability $q(i,j)$ and accept with
+\BE{a(i,j)=\min\bpa{1,\f{\pi_jq(j,i)}{\pi_iq(i,j)}}
+ =\min\bpa{1,\f{b_jq(j,i)}{b_iq(i,j)}}.}
+On rejection, remain at $i$. For $i\ne j$,
+\BE{\pi_iq(i,j)a(i,j)=\min(\pi_iq(i,j),\pi_jq(j,i))=\pi_jq(j,i)a(j,i).}
+Thus detailed balance holds and the unknown normalizer cancels. The same density-ratio argument applies to continuous states.
+
+\textbf{Metropolis-adjusted Langevin algorithm (MALA)}: Use the ULA Gaussian proposal
+\BE{q_\eta(y\mid x)=\calN\bpa{y;x+\eta\nabla\log\pi(x),2\eta\vbI}}
+and accept it with
+\BE{a(x,y)=\min\bpa{1,\f{\pi(y)q_\eta(x\mid y)}{\pi(x)q_\eta(y\mid x)}}.}
+This combines Langevin's gradient-based proposals with a rejection step. Related MCMC corrections can be used in diffusion sampling when the required target-density ratios are available.
+
+\end{document}
