@@ -1,22 +1,28 @@
 {
-  description = "10-403 notes devenv";
+  description = "CMU notes LaTeX development environment";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs";
   outputs =
-    { self, nixpkgs }:
+    { nixpkgs, ... }:
     let
-      system = "aarch64-darwin";
-      pkgs = import nixpkgs {
-        inherit system;
-        config.allowUnfree = true;
-      };
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+        "x86_64-darwin"
+        "aarch64-darwin"
+      ];
     in
     {
-      devShells.${system}.default = pkgs.mkShell {
-        buildInputs = with pkgs; [
-          texliveFull
-          texlivePackages.enumitem
-        ];
-      };
+      devShells = nixpkgs.lib.genAttrs systems (
+        system:
+        let
+          pkgs = import nixpkgs { inherit system; };
+          tex = pkgs.texlive.combine { inherit (pkgs.texlive) scheme-full; };
+        in
+        {
+          default = pkgs.mkShell {
+            packages = [ tex ];
+          };
+        }
+      );
     };
 }
-
